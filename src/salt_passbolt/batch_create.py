@@ -13,15 +13,17 @@ Passwords themselves are never printed.
 import argparse
 import getpass
 import json
+import re
 import secrets
 import string
 import sys
-import uuid
 from typing import Callable, Iterable, Optional, Sequence
 
 import requests
 
-from .api import PassboltClient, PassboltError, PassboltMfaRequired, _describe
+from .api import (
+    PassboltAuthError, PassboltClient, PassboltError, PassboltMfaRequired, _describe,
+)
 from .pgp_backend import SequoiaBackend
 
 PASSWORD_LENGTH = 32
@@ -36,8 +38,8 @@ _DEFAULT_PERMISSION = "update"
 _RESOURCE_TYPE_SLUGS = ("password-and-description", "password-string")
 
 
-class Aborted(Exception):
-    """The operator cancelled an interactive prompt."""
+_TOTP_ATTEMPTS = 3
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 
 
 def generate_password(length: int = PASSWORD_LENGTH) -> str:
@@ -46,16 +48,38 @@ def generate_password(length: int = PASSWORD_LENGTH) -> str:
 
 
 def is_uuid(value: str) -> bool:
-    try:
-        uuid.UUID(value)
-    except ValueError:
-        return False
-    return True
+    """
+    True for the canonical 8-4-4-4-12 form only. `uuid.UUID()` would also take
+    32 bare hex digits, braces and `urn:uuid:`, which may be meant as a group
+    name and are not what the server expects in a URL.
+    """
+    return bool(_UUID_RE.fullmatch(value))
 
 
 # --------------------------------------------------------------------------
 # Passbolt operations
 # --------------------------------------------------------------------------
+
+def _body(answer, kind: type, what: str):
+    """
+    The `body` of a decoded API answer, checked to be a `kind` (dict or list).
+
+    A different Passbolt version or a proxy can answer with valid JSON of
+    another shape; that has to surface as a PassboltError, not as a KeyError
+    or AttributeError somewhere further down.
+    """
+    body = answer.get("body") if isinstance(answer, dict) else None
+    if not isinstance(body, kind):
+        raise PassboltError(f"Unexpected answer from the Passbolt server for {what}.")
+    return body
+
+
+def _with_id(body: dict, what: str) -> dict:
+    """`body`, checked to carry the UUID the rest of the run depends on."""
+    if not isinstance(body.get("id"), str) or not body["id"]:
+        raise PassboltError(f"The Passbolt server's answer for {what} has no id.")
+    return body
+
 
 def user_label(user: dict) -> str:
     profile = user.get("profile") or {}
@@ -71,10 +95,12 @@ def list_active_users(client: PassboltClient) -> list:
     Users that can receive secrets: active, not deleted, with a public key.
     Sorted by label for a stable selection list.
     """
-    users = client.get("/users.json?api-version=v2")["body"]
+    users = _body(client.get("/users.json?api-version=v2"), list, "the user list")
     usable = [
         user for user in users
-        if user.get("active", True)
+        if isinstance(user, dict)
+        and isinstance(user.get("id"), str)
+        and user.get("active", True)
         and not user.get("deleted", False)
         and (user.get("gpgkey") or {}).get("armored_key")
     ]
@@ -88,11 +114,13 @@ def pick_resource_type(client: PassboltClient) -> dict:
     Only the v4 types with cleartext metadata are supported. A v5 server that
     only allows encrypted metadata has none of them available.
     """
-    types = client.get("/resource-types.json?api-version=v2")["body"]
-    by_slug = {t["slug"]: t for t in types if not t.get("deleted")}
+    types = _body(client.get("/resource-types.json?api-version=v2"), list, "the resource types")
+    by_slug = {
+        t.get("slug"): t for t in types if isinstance(t, dict) and not t.get("deleted")
+    }
     for slug in _RESOURCE_TYPE_SLUGS:
         if slug in by_slug:
-            return by_slug[slug]
+            return _with_id(by_slug[slug], f"resource type {slug}")
     raise PassboltError(
         "The Passbolt server offers none of the supported resource types "
         f"({', '.join(_RESOURCE_TYPE_SLUGS)}). Servers that only allow encrypted "
@@ -120,7 +148,25 @@ def create_group(
             {"user_id": user_id, "is_admin": user_id in managers} for user_id in member_ids
         ],
     }
-    return client.post("/groups.json?api-version=v2", payload)["body"]
+    group = _with_id(
+        _body(client.post("/groups.json?api-version=v2", payload), dict, "the new group"),
+        "the new group",
+    )
+    group.setdefault("name", name)
+    return group
+
+
+def get_group(client: PassboltClient, group_id: str) -> dict:
+    """An existing group with its memberships."""
+    group = _with_id(
+        _body(
+            client.get(f"/groups/{group_id}.json?api-version=v2&contain[groups_users]=1"),
+            dict, "the group",
+        ),
+        "the group",
+    )
+    group.setdefault("name", group_id)
+    return group
 
 
 def create_resource(
@@ -143,7 +189,67 @@ def create_resource(
             {"data": backend.encrypt(secret_plaintext(resource_type, password), [own_cert])}
         ],
     }
-    return client.post("/resources.json?api-version=v2", payload)["body"]["id"]
+    answer = client.post("/resources.json?api-version=v2", payload)
+    return _with_id(_body(answer, dict, "the new password"), "the new password")["id"]
+
+
+def find_created_resource(
+    client: PassboltClient,
+    backend: SequoiaBackend,
+    resource_type: dict,
+    name: str,
+    password: str,
+    known_ids: Iterable[str],
+) -> Optional[str]:
+    """
+    After a create request whose outcome is unknown (timeout, unreadable
+    answer): the UUID of the resource if the server did create it, else None.
+
+    A resource counts as ours if the operator owns it, it has the name, it is
+    not one we already recorded, and its secret decrypts to exactly what we
+    sent. The last check keeps an older resource of the same name out.
+    """
+    known = set(known_ids)
+    expected = secret_plaintext(resource_type, password)
+    resources = _body(
+        client.get("/resources.json?api-version=v2&filter[is-owned-by-me]=1"),
+        list, "the resource list",
+    )
+    for resource in resources:
+        if not isinstance(resource, dict) or resource.get("name") != name:
+            continue
+        resource_id = resource.get("id")
+        if not isinstance(resource_id, str) or resource_id in known:
+            continue
+        secret = _body(
+            client.get(f"/secrets/resource/{resource_id}.json?api-version=v2"), dict, "a secret"
+        )
+        try:
+            if backend.decrypt(secret.get("data") or "") == expected:
+                return resource_id
+        except Exception:  # not decryptable by us: not the one we just created
+            continue
+    return None
+
+
+def _added_user_ids(simulation: dict) -> list:
+    """User UUIDs that gain access according to a share simulation."""
+    changes = simulation.get("changes") or {}
+    entries = (changes.get("added") if isinstance(changes, dict) else None) or []
+    if not isinstance(changes, dict) or not isinstance(entries, list):
+        raise PassboltError("Unexpected answer from the Passbolt server for the share simulation.")
+    user_ids = []
+    for entry in entries:
+        nested = (entry.get("User") or entry.get("user")) if isinstance(entry, dict) else None
+        user_id = nested.get("id") if isinstance(nested, dict) else None
+        if user_id is None and isinstance(entry, dict):
+            user_id = entry.get("user_id")
+        if not isinstance(user_id, str) or not user_id:
+            raise PassboltError(
+                "The share simulation of the Passbolt server lists a user without an id."
+            )
+        user_ids.append(user_id)
+    return user_ids
 
 
 def share_with_group(
@@ -171,14 +277,14 @@ def share_with_group(
         "aco_foreign_key": resource_id,
         "type": permission,
     }]
-    simulation = client.post(
-        f"/share/simulate/resource/{resource_id}.json?api-version=v2",
-        {"permissions": permissions},
-    )["body"]
-    added = [
-        (entry.get("User") or entry.get("user") or {}).get("id") or entry.get("user_id")
-        for entry in (simulation.get("changes") or {}).get("added") or []
-    ]
+    simulation = _body(
+        client.post(
+            f"/share/simulate/resource/{resource_id}.json?api-version=v2",
+            {"permissions": permissions},
+        ),
+        dict, "the share simulation",
+    )
+    added = _added_user_ids(simulation)
 
     plaintext = secret_plaintext(resource_type, password)
     new_secrets = []
@@ -286,8 +392,16 @@ def _multi_select_plain(title: str, labels: Sequence[str], preselected: Iterable
 
 def _multi_select_curses(title: str, labels: Sequence[str], preselected: Iterable[int]) -> list:
     """
-    Checkbox list. Arrow keys move, Space toggles, typing filters, Enter
-    confirms, Esc cancels.
+    Checkbox list. Arrow keys move, Tab toggles, typing filters, Enter
+    confirms, Esc clears the filter, Ctrl-C cancels.
+
+    Space toggles too, but only while the filter is empty: labels are
+    "First Last <email>", so a space has to be typeable into the filter
+    without ticking whichever row happens to be highlighted.
+
+    Esc never cancels. A lone Esc is indistinguishable from the start of an
+    arrow-key sequence that arrives slowly (SSH) or from Alt+letter, and
+    cancelling here would throw away the whole run.
     """
     import curses
 
@@ -320,7 +434,7 @@ def _multi_select_curses(title: str, labels: Sequence[str], preselected: Iterabl
                         pass
 
             put(0, title, curses.A_BOLD)
-            put(1, f"Filter: {needle}" if needle else "Type to filter")
+            put(1, f"Filter: {needle}_  (Esc clears)" if needle else "Type to filter")
             for row, index in enumerate(visible[top:top + rows]):
                 mark = "x" if index in selected else " "
                 attr = curses.A_REVERSE if top + row == cursor else 0
@@ -328,8 +442,8 @@ def _multi_select_curses(title: str, labels: Sequence[str], preselected: Iterabl
             if not visible:
                 put(2, "  (no match)")
             put(height - 1,
-                f"{len(selected)} selected | Space: toggle | Ctrl-A: all | "
-                "Enter: confirm | Esc: cancel", curses.A_DIM)
+                f"{len(selected)} selected | Tab: toggle | Ctrl-A: all | "
+                "Enter: confirm | Ctrl-C: cancel", curses.A_DIM)
             screen.refresh()
 
             key = screen.get_wch()
@@ -345,7 +459,7 @@ def _multi_select_curses(title: str, labels: Sequence[str], preselected: Iterabl
                 cursor = 0
             elif key == curses.KEY_END:
                 cursor = len(visible) - 1
-            elif key == " ":
+            elif key == "\t" or (key == " " and not needle):
                 if visible:
                     selected ^= {visible[cursor]}
                     cursor += 1
@@ -355,7 +469,7 @@ def _multi_select_curses(title: str, labels: Sequence[str], preselected: Iterabl
             elif key in ("\n", "\r", curses.KEY_ENTER):
                 return sorted(selected)
             elif key == "\x1b":
-                raise Aborted()
+                needle = ""
             elif key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
                 needle = needle[:-1]
             elif key == "\x15":  # Ctrl-U
@@ -365,7 +479,9 @@ def _multi_select_curses(title: str, labels: Sequence[str], preselected: Iterabl
                 cursor = 0
 
     if hasattr(curses, "set_escdelay"):
-        curses.set_escdelay(25)  # make a lone Esc cancel without a 1s pause
+        # Long enough for an arrow-key sequence over a slow link to arrive in
+        # one piece, short enough that Esc still feels immediate.
+        curses.set_escdelay(200)
     return curses.wrapper(run)
 
 
@@ -401,22 +517,44 @@ def login(client: PassboltClient, ask_totp: Callable[[], str]):
                 "This account requires MFA, but only TOTP is supported here. "
                 f"The server offers: {', '.join(e.providers)}."
             ) from e
-        client.verify_totp(ask_totp())
+        for attempt in range(1, _TOTP_ATTEMPTS + 1):
+            try:
+                client.verify_totp(ask_totp())
+                return
+            except PassboltMfaRequired as still:
+                # The code was accepted but the session is not: asking again
+                # cannot help.
+                raise PassboltAuthError(
+                    "Passbolt accepted the TOTP code but still asks for MFA. The MFA cookie "
+                    "was probably not kept, e.g. because of a proxy or a server URL that "
+                    "differs from the one Passbolt is configured with."
+                ) from still
+            except PassboltAuthError as rejected:
+                if attempt == _TOTP_ATTEMPTS:
+                    raise
+                print(f"  {rejected}\n  Try again with a fresh code.")
 
 
 def choose_group(client: PassboltClient, users: Sequence[dict], me_id: str) -> dict:
     """Ask for a new group name or an existing group UUID; returns the group."""
     while True:
         answer = ask("New group name, or UUID of an existing group")
-        if answer:
+        if not answer:
+            continue
+        if not is_uuid(answer):
             break
-
-    if is_uuid(answer):
-        group = client.get(f"/groups/{answer}.json?api-version=v2&contain[groups_users]=1")["body"]
+        try:
+            group = get_group(client, answer.lower())
+        except requests.exceptions.HTTPError as e:
+            if not _is_client_error(e):
+                raise
+            print(f"  No usable group with that UUID: {explain(e)}")
+            continue
         by_id = {user["id"]: user for user in users}
         members = [
-            user_label(by_id[m["user_id"]]) if m.get("user_id") in by_id else m.get("user_id", "?")
-            for m in group.get("groups_users") or []
+            user_label(by_id[m["user_id"]]) if m.get("user_id") in by_id
+            else str(m.get("user_id") or "?")
+            for m in group.get("groups_users") or [] if isinstance(m, dict)
         ]
         print(f"Using existing group \"{group['name']}\" ({group['id']}).")
         if members:
@@ -446,11 +584,29 @@ def choose_group(client: PassboltClient, users: Sequence[dict], me_id: str) -> d
         managers = [members[i] for i in chosen]
     print("Group manager(s): " + ", ".join(user_label(user) for user in managers))
 
-    group = create_group(
-        client, answer, [user["id"] for user in members], [user["id"] for user in managers]
-    )
+    name = answer
+    while True:
+        try:
+            group = create_group(
+                client, name, [user["id"] for user in members], [user["id"] for user in managers]
+            )
+            break
+        except requests.exceptions.HTTPError as e:
+            # Typically a name that is taken. Keep the selection, ask again.
+            if not _is_client_error(e):
+                raise
+            print(f"  The server refused to create group \"{name}\": {explain(e)}")
+            name = ""
+            while not name:
+                name = ask("Different group name (members are kept)")
     print(f"Created group \"{group['name']}\" ({group['id']}).")
     return group
+
+
+def _is_client_error(error: Exception) -> bool:
+    """True if the server answered with a 4xx, i.e. it refused the request."""
+    response = getattr(error, "response", None)
+    return response is not None and 400 <= response.status_code < 500
 
 
 def choose_permission() -> int:
@@ -463,6 +619,37 @@ def choose_permission() -> int:
         print("  Please answer read, update or owner.")
 
 
+def ask_password() -> Optional[str]:
+    """
+    The password to store, or None if one should be generated.
+
+    Input is hidden, so a typed password is asked for twice: a typo would
+    otherwise end up in Passbolt, and from there on the minions, unnoticed.
+    """
+    while True:
+        password = getpass.getpass(
+            f"  Password (hidden, empty = generate {PASSWORD_LENGTH} alphanumeric chars): "
+        )
+        if not password:
+            return None
+        if getpass.getpass("  Repeat the password: ") == password:
+            return password
+        print("  The two entries differ. Try again.")
+
+
+def _surely_not_created(error: Exception) -> bool:
+    """
+    True if a failed create request cannot have left a resource behind:
+    encryption failed before anything was sent, no connection was made, or
+    the server refused the request.
+    """
+    if isinstance(error, requests.exceptions.ConnectTimeout):
+        return True
+    if isinstance(error, requests.exceptions.RequestException):
+        return _is_client_error(error)
+    return isinstance(error, RuntimeError)
+
+
 def password_loop(
     client: PassboltClient,
     backend: SequoiaBackend,
@@ -472,24 +659,26 @@ def password_loop(
     group: dict,
     permission: int,
     created: list,
-):
+) -> int:
     """
     Ask for passwords until an empty name is entered. Each one is created and
     shared immediately, and appended to `created` so that the summary is
     complete even if a later step fails.
+
+    Returns the number of passwords that could not be created. Passwords that
+    were created but not shared are in `created` with `shared` False.
     """
+    failed = 0
     print("\nEnter the passwords to create. Leave the name empty to finish.")
     while True:
         print(f"\nPassword #{len(created) + 1}")
         name = ask("  Name (empty to finish)")
         if not name:
-            return
+            return failed
         uri = ask("  URL")
         username = ask("  Username")
-        password = getpass.getpass(
-            f"  Password (hidden, empty = generate {PASSWORD_LENGTH} alphanumeric chars): "
-        )
-        generated = not password
+        password = ask_password()
+        generated = password is None
         if generated:
             password = generate_password()
 
@@ -497,9 +686,38 @@ def password_loop(
             resource_id = create_resource(
                 client, backend, resource_type, own_cert, name, username, uri, password
             )
-        except (requests.exceptions.RequestException, RuntimeError) as e:
+        except KeyboardInterrupt:
+            print(
+                f"\n  Interrupted while creating \"{name}\". It may exist on the server "
+                "without being listed below: check in Passbolt.",
+                file=sys.stderr,
+            )
+            raise
+        except (requests.exceptions.RequestException, RuntimeError, PassboltError) as e:
             print(f"  FAILED to create \"{name}\": {explain(e)}")
-            continue
+            if _surely_not_created(e):
+                failed += 1
+                continue
+            # A timeout or an unreadable answer says nothing about whether the
+            # server stored the resource. Retrying blindly would leave an
+            # unshared duplicate that the summary does not mention.
+            print("  The server may have created it anyway. Checking ...")
+            try:
+                resource_id = find_created_resource(
+                    client, backend, resource_type, name, password,
+                    [entry["id"] for entry in created],
+                )
+            except Exception as lookup_error:
+                failed += 1
+                print(f"  Could not check: {explain(lookup_error)}")
+                print(f"  Look for \"{name}\" in Passbolt before entering it again, "
+                      "to avoid a duplicate.")
+                continue
+            if resource_id is None:
+                failed += 1
+                print("  It was not created. Enter it again to retry.")
+                continue
+            print("  It was created after all. Continuing with sharing.")
 
         entry = {"id": resource_id, "name": name, "username": username, "uri": uri,
                  "shared": False}
@@ -509,7 +727,9 @@ def password_loop(
                 client, backend, resource_type, resource_id, group["id"], permission,
                 password, certs_by_user,
             )
-        except (requests.exceptions.RequestException, RuntimeError, PassboltError) as e:
+        except Exception as e:
+            # Anything at all: the resource exists by now, so the run has to
+            # go on and the summary has to flag it, whatever went wrong.
             print(f"  Created {resource_id}, but sharing with the group FAILED: {explain(e)}")
             print("  The password exists and is only visible to you. Share it manually.")
             continue
@@ -529,9 +749,12 @@ def run(args) -> int:
     client = PassboltClient({"SERVER": server}, backend)
     group = None
     created = []
+    failed = 0
     try:
         login(client, lambda: ask("TOTP code"))
-        me = client.get("/users/me.json?api-version=v2")["body"]
+        me = _with_id(
+            _body(client.get("/users/me.json?api-version=v2"), dict, "your user"), "your user"
+        )
         print(f"Logged in to {client.server_url} as {user_label(me)}.")
 
         users = list_active_users(client)
@@ -543,7 +766,7 @@ def run(args) -> int:
 
         group = choose_group(client, users, me["id"])
         permission = choose_permission()
-        password_loop(
+        failed = password_loop(
             client, backend, resource_type, own_cert, certs_by_user, group, permission, created
         )
     finally:
@@ -552,6 +775,15 @@ def run(args) -> int:
             print("\n" + "=" * 72)
             print(format_summary(client.server_url, group, created))
             print("=" * 72)
+
+    unshared = sum(1 for resource in created if not resource["shared"])
+    if failed or unshared:
+        print(
+            f"Incomplete: {failed} password(s) not created, {unshared} created but not "
+            "shared with the group.",
+            file=sys.stderr,
+        )
+        return 1
     return 0
 
 
@@ -567,7 +799,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         return run(args)
-    except (KeyboardInterrupt, EOFError, Aborted):
+    except (KeyboardInterrupt, EOFError):
         print("\nAborted.", file=sys.stderr)
         return 130
     except requests.exceptions.HTTPError as e:

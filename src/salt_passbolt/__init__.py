@@ -6,7 +6,7 @@ import json
 import logging
 import uuid
 
-from .api import PassboltClient, PassboltError
+from .api import PassboltClient, PassboltError, PassboltMfaRequired
 from .pgp_backend import SequoiaBackend
 
 logger = logging.getLogger(__name__)
@@ -154,6 +154,12 @@ def fetch_passbolt_passwords(group_uuid: str) -> dict:
     try:
         client.login()
         return generate_pillar(client, backend, group_uuid)
+    except PassboltMfaRequired as e:
+        raise PassboltMfaRequired(
+            f"{e} MFA is not supported for pillars: disable it for the Salt master's "
+            "Passbolt user.",
+            providers=e.providers,
+        ) from e
     except PassboltError:
         raise
     except Exception as e:

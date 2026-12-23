@@ -14,27 +14,51 @@ TYPE = {"id": "type-1", "slug": "password-and-description"}
 class FakeBackend:
     def __init__(self):
         self.calls = []
+        self.stored = {}
 
     def encrypt(self, plaintext, certs):
         self.calls.append((plaintext, list(certs)))
         return f"ENC[{certs[0]}]"
 
+    def decrypt(self, armored):
+        return self.stored[armored]
+
+
+def http_error(status):
+    response = requests.Response()
+    response.status_code = status
+    response._content = b"nope"
+    return requests.exceptions.HTTPError(f"HTTP {status}", response=response)
+
 
 class FakeClient:
-    """Records writes and replays canned answers keyed by URL prefix."""
+    """
+    Records writes and replays canned answers keyed by URL prefix.
+
+    `fail` is a list of prefixes that raise a ConnectionError, or a dict of
+    prefix -> list of exceptions raised one per call (then the call succeeds).
+    `raw` answers are returned as they are, without the {"body": ...} wrapper.
+    """
 
     server_url = "https://passbolt.example.com"
 
-    def __init__(self, answers=None, fail=None):
+    def __init__(self, answers=None, fail=None, raw=None):
         self.answers = answers or {}
         self.fail = fail or ()
+        self.raw = raw or {}
         self.calls = []
 
     def _answer(self, method, url, payload=None):
         self.calls.append((method, url, payload))
         for prefix in self.fail:
             if url.startswith(prefix):
-                raise requests.exceptions.ConnectionError("boom")
+                if not isinstance(self.fail, dict):
+                    raise requests.exceptions.ConnectionError("boom")
+                if self.fail[prefix]:
+                    raise self.fail[prefix].pop(0)
+        for prefix, answer in self.raw.items():
+            if url.startswith(prefix):
+                return answer
         for prefix, body in self.answers.items():
             if url.startswith(prefix):
                 return {"body": body}
@@ -231,15 +255,217 @@ def test_password_loop_generates_password_and_records_result(monkeypatch, capsys
 
 
 def test_password_loop_keeps_given_password_and_flags_failed_share(monkeypatch, capsys):
-    _inputs(monkeypatch, ["db", "", "", ""], ["s3cret"])
+    # A mistyped repetition is asked for again instead of being stored.
+    _inputs(monkeypatch, ["db", "", "", ""], ["s3cret", "s3crte", "s3cret", "s3cret"])
     client = FakeClient({"/resources.json": {"id": "res-1"}}, fail=["/share/simulate/"])
     backend = FakeBackend()
     created = []
-    bc.password_loop(client, backend, TYPE, "CERT-me", {}, {"id": GROUP_ID, "name": "ops"},
-                     7, created)
+    failed = bc.password_loop(client, backend, TYPE, "CERT-me", {},
+                              {"id": GROUP_ID, "name": "ops"}, 7, created)
+    assert failed == 0
+    assert len([c for c in client.calls if c[1].startswith("/resources.json")]) == 1
     assert json.loads(backend.calls[0][0])["password"] == "s3cret"
     assert created[0]["shared"] is False
     assert "FAILED" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("simulation", [
+    ["not", "a", "dict"],
+    {"changes": {"added": ["not-a-dict"]}},
+    {"changes": {"added": [{"User": "not-a-dict"}]}},
+    {"changes": ["not", "a", "dict"]},
+])
+def test_password_loop_survives_unexpected_share_answer(monkeypatch, capsys, simulation):
+    _inputs(monkeypatch, ["db", "", "", ""], [""])
+    client = FakeClient({"/resources.json": {"id": "res-1"}, "/share/simulate/": simulation})
+    created = []
+    failed = bc.password_loop(client, FakeBackend(), TYPE, "CERT-me", {},
+                              {"id": GROUP_ID, "name": "ops"}, 7, created)
+    assert failed == 0 and created[0]["shared"] is False
+    assert "sharing with the group FAILED" in capsys.readouterr().out
+    assert not [c for c in client.calls if c[0] == "PUT"]
+
+
+def test_create_resource_rejects_answer_without_id():
+    for raw in ({"body": {}}, {"body": []}, [], {"header": {}}):
+        client = FakeClient(raw={"/resources.json": raw})
+        with pytest.raises(PassboltError):
+            bc.create_resource(client, FakeBackend(), TYPE, "CERT-me", "db", "", "", "pw")
+
+
+def _timed_out_create(backend, existing):
+    """A client whose create request times out, with `existing` owned resources."""
+    for resource_id, plaintext in existing.items():
+        backend.stored[f"SECRET-{resource_id}"] = plaintext
+    answers = {
+        "/resources.json?api-version=v2&filter[is-owned-by-me]": [
+            {"id": resource_id, "name": "db"} for resource_id in existing
+        ],
+        "/share/simulate/": {"changes": {"added": []}},
+    }
+    answers.update({
+        f"/secrets/resource/{resource_id}.json": {"data": f"SECRET-{resource_id}"}
+        for resource_id in existing
+    })
+    return FakeClient(
+        answers, fail={"/resources.json?api-version=v2": [requests.exceptions.ReadTimeout("slow")]}
+    )
+
+
+def test_password_loop_adopts_resource_created_despite_timeout(monkeypatch, capsys):
+    _inputs(monkeypatch, ["db", "", "", ""], ["s3cret", "s3cret"])
+    backend = FakeBackend()
+    ours = bc.secret_plaintext(TYPE, "s3cret")
+    # "old" has the same name but another secret: it must not be adopted.
+    client = _timed_out_create(backend, {"old": bc.secret_plaintext(TYPE, "other"), "new": ours})
+    created = []
+    failed = bc.password_loop(client, backend, TYPE, "CERT-me", {},
+                              {"id": GROUP_ID, "name": "ops"}, 7, created)
+    assert failed == 0
+    assert [(r["id"], r["shared"]) for r in created] == [("new", True)]
+    assert "created after all" in capsys.readouterr().out
+
+
+def test_password_loop_counts_create_that_did_not_happen(monkeypatch, capsys):
+    _inputs(monkeypatch, ["db", "", "", ""], [""])
+    backend = FakeBackend()
+    client = _timed_out_create(backend, {"old": bc.secret_plaintext(TYPE, "other")})
+    created = []
+    failed = bc.password_loop(client, backend, TYPE, "CERT-me", {},
+                              {"id": GROUP_ID, "name": "ops"}, 7, created)
+    assert (failed, created) == (1, [])
+    assert "was not created" in capsys.readouterr().out
+
+
+def test_password_loop_does_not_look_up_after_refused_create(monkeypatch):
+    _inputs(monkeypatch, ["db", "", "", ""], [""])
+    client = FakeClient(fail={"/resources.json": [http_error(400)]})
+    created = []
+    failed = bc.password_loop(client, FakeBackend(), TYPE, "CERT-me", {},
+                              {"id": GROUP_ID, "name": "ops"}, 7, created)
+    assert (failed, created) == (1, [])
+    assert [c[0] for c in client.calls] == ["POST"]
+
+
+@pytest.mark.parametrize("value,expected", [
+    (GROUP_ID, True),
+    (GROUP_ID.upper(), True),
+    ("deadbeefdeadbeefdeadbeefdeadbeef", False),
+    ("{" + GROUP_ID + "}", False),
+    ("urn:uuid:" + GROUP_ID, False),
+    ("ops", False),
+])
+def test_is_uuid_accepts_canonical_form_only(value, expected):
+    assert bc.is_uuid(value) is expected
+
+
+def test_login_asks_again_after_wrong_totp_code(capsys):
+    from salt_passbolt.api import PassboltAuthError
+
+    class Client:
+        def __init__(self, outcomes):
+            self.outcomes, self.codes = list(outcomes), []
+
+        def login(self):
+            raise PassboltMfaRequired("mfa", providers=["totp"])
+
+        def verify_totp(self, code):
+            self.codes.append(code)
+            outcome = self.outcomes.pop(0)
+            if outcome:
+                raise outcome
+
+    codes = iter(["111111", "222222", "333333"])
+    retry = Client([PassboltAuthError("TOTP code was rejected"), None])
+    bc.login(retry, lambda: next(codes))
+    assert retry.codes == ["111111", "222222"]
+    assert "rejected" in capsys.readouterr().out
+
+    always_wrong = Client([PassboltAuthError("TOTP code was rejected")] * 3)
+    with pytest.raises(PassboltAuthError, match="rejected"):
+        bc.login(always_wrong, lambda: "000000")
+    assert len(always_wrong.codes) == 3
+
+    # Code accepted, session still blocked: no point in asking again, and the
+    # advice must not be the pillar's "disable MFA for the Salt master".
+    blocked = Client([PassboltMfaRequired("Passbolt requires MFA for this account.")])
+    with pytest.raises(PassboltAuthError, match="cookie") as excinfo:
+        bc.login(blocked, lambda: "123456")
+    assert len(blocked.codes) == 1 and "Salt master" not in str(excinfo.value)
+
+
+def test_choose_group_asks_again_for_unknown_uuid(monkeypatch, capsys):
+    other = "11111111-2222-3333-4444-555555555555"
+    _inputs(monkeypatch, [other, GROUP_ID], [])
+    client = FakeClient(
+        {f"/groups/{GROUP_ID}.json": {"id": GROUP_ID, "name": "ops"}},
+        fail={f"/groups/{other}.json": [http_error(404)]},
+    )
+    assert bc.choose_group(client, [user("a", "a@example.com")], "a")["id"] == GROUP_ID
+    assert "No usable group" in capsys.readouterr().out
+
+
+def test_choose_group_keeps_selection_when_name_is_refused(monkeypatch, capsys):
+    _inputs(monkeypatch, ["ops", "1,2", "1", "", "ops2"], [])
+    client = FakeClient(
+        {"/groups.json": {"id": GROUP_ID, "name": "ops2"}},
+        fail={"/groups.json": [http_error(400)]},
+    )
+    users = [user("a", "a@example.com"), user("b", "b@example.com")]
+    bc.choose_group(client, users, "a")
+    posts = [c[2] for c in client.calls if c[0] == "POST"]
+    assert [p["name"] for p in posts] == ["ops", "ops2"]
+    assert posts[0]["groups_users"] == posts[1]["groups_users"]
+    assert "refused" in capsys.readouterr().out
+
+
+class _Args:
+    key_file = "key.asc"
+    server = "https://passbolt.example.com"
+
+
+def _run(monkeypatch, client, answers, passwords):
+    _inputs(monkeypatch, answers, ["passphrase"] + passwords)
+    client.login = lambda: None
+    client.close = lambda: None
+    monkeypatch.setattr(bc, "SequoiaBackend", lambda **kwargs: FakeBackend())
+    monkeypatch.setattr(bc, "PassboltClient", lambda config, backend: client)
+    return bc.run(_Args())
+
+
+def _run_answers(**extra):
+    return {
+        "/users/me.json": user("a", "a@example.com"),
+        "/users.json": [user("a", "a@example.com")],
+        "/resource-types.json": [TYPE],
+        f"/groups/{GROUP_ID}.json": {"id": GROUP_ID, "name": "ops"},
+        "/resources.json": {"id": "res-1"},
+        "/share/simulate/": {"changes": {"added": []}},
+        **extra,
+    }
+
+
+def test_run_exit_status_reflects_failures(monkeypatch, capsys):
+    answers = [GROUP_ID, "", "db", "", "", ""]
+    assert _run(monkeypatch, FakeClient(_run_answers()), answers, [""]) == 0
+
+    unshared = FakeClient(_run_answers(), fail=["/share/simulate/"])
+    assert _run(monkeypatch, unshared, answers, [""]) == 1
+
+    not_created = FakeClient(_run_answers(), fail={"/resources.json": [http_error(400)]})
+    assert _run(monkeypatch, not_created, answers, [""]) == 1
+    assert "1 password(s) not created" in capsys.readouterr().err
+
+
+def test_main_reports_unexpected_answer_as_error(monkeypatch, capsys):
+    client = FakeClient(raw={"/users/me.json": {"body": ["html?"]}})
+    _inputs(monkeypatch, [], ["passphrase"])
+    client.login = lambda: None
+    client.close = lambda: None
+    monkeypatch.setattr(bc, "SequoiaBackend", lambda **kwargs: FakeBackend())
+    monkeypatch.setattr(bc, "PassboltClient", lambda config, backend: client)
+    assert bc.main(["key.asc", "--server", "https://passbolt.example.com"]) == 1
+    assert "Unexpected answer" in capsys.readouterr().err
 
 
 def test_choose_group_accepts_existing_uuid(monkeypatch):

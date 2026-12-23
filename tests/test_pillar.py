@@ -172,3 +172,38 @@ def test_fetch_reports_unreadable_key_file_not_a_server_error(monkeypatch):
 
     with pytest.raises(PassboltError, match="/etc/salt/broken.asc"):
         salt_passbolt.fetch_passbolt_passwords(GROUP_UUID)
+
+
+def test_fetch_tells_the_salt_admin_to_disable_mfa(monkeypatch):
+    """The pillar adds its own advice to the client's neutral MFA error."""
+    from salt_passbolt.api import PassboltMfaRequired
+
+    monkeypatch.setattr(
+        salt_passbolt,
+        "load_config",
+        lambda: {
+            "SERVER": "https://passbolt.example.com",
+            "USER_PRIVATE_KEY_FILE": "/etc/salt/key.asc",
+        },
+    )
+
+    class Backend:
+        def __init__(self, key_file=None, passphrase=None):
+            pass
+
+    class Client:
+        def __init__(self, config, backend):
+            pass
+
+        def login(self):
+            raise PassboltMfaRequired("Passbolt requires MFA for this account.", ["totp"])
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(salt_passbolt, "SequoiaBackend", Backend)
+    monkeypatch.setattr(salt_passbolt, "PassboltClient", Client)
+
+    with pytest.raises(PassboltMfaRequired, match="Salt master") as excinfo:
+        salt_passbolt.fetch_passbolt_passwords(GROUP_UUID)
+    assert excinfo.value.providers == ["totp"]

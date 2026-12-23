@@ -76,17 +76,18 @@ passbolt-salt-batch ~/passbolt_private.asc --server https://passbolt.example.com
 1. It asks for the passphrase of your private key and logs in. If your account uses TOTP as second
    factor, it asks for a code.
 2. Enter a new group name, or the UUID of an existing group.
-3. For a new group, tick the members in a checkbox list (arrow keys, Space to toggle, type to
-   filter, Enter to confirm), then the group manager(s). Remember to include the Salt master's
+3. For a new group, tick the members in a checkbox list (arrow keys, Tab to toggle, type to
+   filter, Esc to clear the filter, Enter to confirm), then the group manager(s). Remember to include the Salt master's
    Passbolt user. Creating groups requires a Passbolt administrator account. The members of an
    existing group are left unchanged.
 4. Enter name, URL and username for as many passwords as you need. Leave the password empty to
-   generate a 32 character alphanumeric one. An empty name ends the loop.
+   generate a 32 character alphanumeric one; a typed password is asked for twice. An empty name
+   ends the loop.
 5. A YAML summary with the group UUID and all password UUIDs and names is printed. It contains no
    secrets, so it can be pasted into a ticket or handed to an LLM to write the pillar and states.
 
 Each password is created with you as owner and then shared with the group (with `update` permission
-by default).
+by default). The exit status is non-zero if any password could not be created or shared.
 
 Limitations: only resource types with cleartext metadata (`password-and-description`,
 `password-string`) are created, so a Passbolt v5 server that enforces encrypted metadata is not

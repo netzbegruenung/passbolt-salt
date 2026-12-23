@@ -146,9 +146,10 @@ class PassboltClient:
             timeout=self.timeout,
         )
         if response.status_code == requests.codes.forbidden and _mfa_required(response):
+            # Neutral on purpose: what to do about it differs between the
+            # pillar (no MFA possible) and the interactive batch helper.
             raise PassboltMfaRequired(
-                "Passbolt requires MFA for this account, which is not supported. "
-                "Disable MFA for the Salt master's Passbolt user.",
+                "Passbolt requires MFA for this account.",
                 providers=_mfa_providers(response),
             )
         try:
@@ -216,7 +217,15 @@ class PassboltClient:
         except requests.exceptions.HTTPError:
             logger.error(f"Passbolt request to {url} failed: {_describe(response)}")
             raise
-        return response.json()
+        try:
+            return response.json()
+        except ValueError as e:
+            # Raised as PassboltError, not as requests' JSONDecodeError: that
+            # one is a RequestException and would read as a network problem.
+            raise PassboltError(
+                f"Passbolt answered the request to {url} with something that is not JSON "
+                f"({_describe(response)}). A proxy or login page may be in front of the API."
+            ) from e
 
     def _headers(self) -> dict:
         return {"X-CSRF-Token": self._session.cookies.get("csrfToken", "")}

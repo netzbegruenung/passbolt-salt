@@ -301,6 +301,19 @@ def test_mfa_error_carries_providers():
     with pytest.raises(PassboltMfaRequired) as excinfo:
         client.login()
     assert excinfo.value.providers == ["totp"]
+    # The exception itself gives no pillar-only advice: the batch helper shows
+    # it to an operator about their own account.
+    assert "Salt master" not in str(excinfo.value)
+
+
+def test_non_json_answer_is_not_reported_as_connection_problem():
+    from salt_passbolt.api import PassboltError
+
+    html = FakeResponse(text="<html>Sign in</html>")
+    client = make_client(lambda method, url, body: html)
+    with pytest.raises(PassboltError, match="not JSON") as excinfo:
+        client.get("/resources.json")
+    assert not isinstance(excinfo.value, requests.exceptions.RequestException)
 
 
 def test_verify_totp_posts_code_and_rechecks_session():
