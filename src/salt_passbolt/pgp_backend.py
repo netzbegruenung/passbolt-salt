@@ -1,5 +1,5 @@
 """
-Sequoia PGP backend for decryption using the `sq` CLI.
+Sequoia PGP backend for decryption (and encryption) using the `sq` CLI.
 
 Each decryption runs in its own process, so concurrent pillar renders do not
 contend on a single gpg-agent.
@@ -9,7 +9,8 @@ import logging
 import os
 import re
 import subprocess
-from typing import Optional, Tuple
+import tempfile
+from typing import Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +86,42 @@ class SequoiaBackend:
         if result.returncode != 0:
             stderr = result.stderr or "Unknown error"
             raise RuntimeError(f"sq decrypt failed: {stderr}")
+        return result.stdout
+
+    def encrypt(self, plaintext: str, recipient_certs: Sequence[str]) -> str:
+        """
+        Encrypt `plaintext` for the given ASCII-armored certificates (public
+        keys) via `sq encrypt`, returning the armored message.
+
+        The plaintext goes in on stdin. The certificates are public, so they
+        are handed over as short-lived temporary files. The message is not
+        signed; Passbolt does not require it.
+        """
+        if not recipient_certs:
+            raise ValueError("At least one recipient certificate is required.")
+
+        with tempfile.TemporaryDirectory(prefix="passbolt-salt-") as tmp:
+            cmd = ["sq"] + _ISOLATION + ["encrypt", "--without-signature"]
+            for index, cert in enumerate(recipient_certs):
+                path = os.path.join(tmp, f"recipient-{index}.asc")
+                with open(path, "w") as f:
+                    f.write(cert)
+                cmd += ["--for-file", path]
+            try:
+                result = subprocess.run(
+                    cmd,
+                    input=plaintext,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as e:
+                raise RuntimeError("sq encrypt timed out") from e
+
+        if result.returncode != 0:
+            stderr = result.stderr or "Unknown error"
+            raise RuntimeError(f"sq encrypt failed: {stderr}")
         return result.stdout
 
     def fingerprint(self) -> str:

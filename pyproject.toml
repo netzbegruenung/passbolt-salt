@@ -20,6 +20,9 @@ dependencies = [
 [project.optional-dependencies]
 test = ["pytest>=7"]
 
+[project.scripts]
+passbolt-salt-batch = "salt_passbolt.batch_create:main"
+
 [project.urls]
 Homepage = "https://github.com/netzbegruenung/passbolt-salt"
 Issues = "https://github.com/netzbegruenung/passbolt-salt/issues"
