@@ -1,8 +1,9 @@
 """
 Minimal Passbolt API client performing GPGAuth login with Sequoia (`sq`).
 
-Only the read paths this module needs are implemented: authenticate, then GET
-JSON. Decryption of the GPGAuth challenge is delegated to the same
+The pillar only needs the read path: authenticate, then GET JSON. The write
+methods (POST/PUT) and TOTP verification exist for the interactive
+`passbolt-salt-batch` helper. Decryption of the GPGAuth challenge is delegated to the same
 SequoiaBackend that decrypts the secrets themselves, so no GnuPG keyring and no
 gpg-agent are involved anywhere in the flow.
 """
@@ -18,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 LOGIN_URL = "/auth/login.json"
 _ME_URL = "/users/me.json"
+_MFA_TOTP_URL = "/mfa/verify/totp.json"
 _DEFAULT_TIMEOUT = 30
 
 
@@ -34,9 +36,22 @@ class PassboltAuthError(PassboltError):
     """The GPGAuth handshake with the Passbolt server failed."""
 
 
+class PassboltMfaRequired(PassboltAuthError):
+    """
+    The account needs a second factor before the session is usable.
+
+    `providers` lists what the server offers (e.g. ["totp"]), empty if the
+    server did not say.
+    """
+
+    def __init__(self, message: str, providers=()):
+        super().__init__(message)
+        self.providers = list(providers)
+
+
 class PassboltClient:
     """
-    Authenticated, read-only session against a Passbolt server.
+    Authenticated session against a Passbolt server.
 
     Usage:
         with PassboltClient(config, backend) as client:
@@ -131,14 +146,33 @@ class PassboltClient:
             timeout=self.timeout,
         )
         if response.status_code == requests.codes.forbidden and _mfa_required(response):
-            raise PassboltAuthError(
+            raise PassboltMfaRequired(
                 "Passbolt requires MFA for this account, which is not supported. "
-                "Disable MFA for the Salt master's Passbolt user."
+                "Disable MFA for the Salt master's Passbolt user.",
+                providers=_mfa_providers(response),
             )
         try:
             response.raise_for_status()
         except requests.exceptions.HTTPError as e:
             raise PassboltAuthError(f"GPGAuth login was rejected: {_describe(response)}") from e
+
+    def verify_totp(self, code: str):
+        """
+        Complete a login that stopped with PassboltMfaRequired using a TOTP code.
+
+        Only for interactive use: the pillar path has nobody to ask for a code.
+        """
+        response = self._session.post(
+            self.server_url + _MFA_TOTP_URL,
+            json={"totp": code.strip()},
+            headers=self._headers(),
+            timeout=self.timeout,
+        )
+        try:
+            response.raise_for_status()
+        except requests.exceptions.HTTPError as e:
+            raise PassboltAuthError(f"TOTP code was rejected: {_describe(response)}") from e
+        self._verify_session()
 
     def get(self, url: str) -> dict:
         """
@@ -149,6 +183,34 @@ class PassboltClient:
             headers=self._headers(),
             timeout=self.timeout,
         )
+        return self._decode(url, response)
+
+    def post(self, url: str, payload: dict) -> dict:
+        """
+        POST JSON to a Passbolt API endpoint and return the decoded JSON body.
+        """
+        response = self._session.post(
+            self.server_url + url,
+            json=payload,
+            headers=self._headers(),
+            timeout=self.timeout,
+        )
+        return self._decode(url, response)
+
+    def put(self, url: str, payload: dict) -> dict:
+        """
+        PUT JSON to a Passbolt API endpoint and return the decoded JSON body.
+        """
+        response = self._session.put(
+            self.server_url + url,
+            json=payload,
+            headers=self._headers(),
+            timeout=self.timeout,
+        )
+        return self._decode(url, response)
+
+    @staticmethod
+    def _decode(url: str, response) -> dict:
         try:
             response.raise_for_status()
         except requests.exceptions.HTTPError:
@@ -186,6 +248,13 @@ def _mfa_required(response) -> bool:
         return response.json()["header"]["message"] == "MFA authentication is required."
     except (ValueError, TypeError, KeyError):
         return "MFA authentication is required" in response.text
+
+
+def _mfa_providers(response) -> list:
+    try:
+        return list(response.json()["body"]["mfa_providers"])
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return []
 
 
 def _describe(response) -> str:

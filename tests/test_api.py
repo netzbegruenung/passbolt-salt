@@ -4,7 +4,9 @@ import urllib.parse
 import pytest
 import requests
 
-from salt_passbolt.api import LOGIN_URL, PassboltAuthError, PassboltClient, _unescape_token
+from salt_passbolt.api import (
+    LOGIN_URL, PassboltAuthError, PassboltClient, PassboltMfaRequired, _unescape_token,
+)
 from salt_passbolt.pgp_backend import SequoiaBackend
 
 SERVER = "https://passbolt.example.com"
@@ -274,3 +276,70 @@ def test_login_with_real_sq_decryption(keypair_no_pass, sq_encrypt):
     assert client.fingerprint == backend.fingerprint()
     posts = [call for call in client._session.calls if call[0] == "POST"]
     assert posts[1][2]["gpg_auth"]["user_token_result"] == TOKEN
+
+
+class WritableSession(FakeSession):
+    """FakeSession that also accepts the write calls of the batch helper."""
+
+    def post(self, url, json=None, timeout=None, headers=None):
+        return super().post(url, json=json, timeout=timeout, headers=headers)
+
+    def put(self, url, json=None, timeout=None, headers=None):
+        self.calls.append(("PUT", url, json, headers))
+        return self.handler("PUT", url, json)
+
+
+def test_mfa_error_carries_providers():
+    me = FakeResponse(
+        status_code=403,
+        json_body={
+            "header": {"message": "MFA authentication is required."},
+            "body": {"mfa_providers": ["totp"]},
+        },
+    )
+    client = make_client(default_handler(me_response=me))
+    with pytest.raises(PassboltMfaRequired) as excinfo:
+        client.login()
+    assert excinfo.value.providers == ["totp"]
+
+
+def test_verify_totp_posts_code_and_rechecks_session():
+    def handler(method, url, body):
+        if method == "POST" and url.endswith("/mfa/verify/totp.json"):
+            return FakeResponse(json_body={"body": {}})
+        if method == "GET" and url.endswith("/users/me.json"):
+            return FakeResponse(json_body={"body": {"id": "me"}})
+        raise AssertionError(f"unexpected request: {method} {url}")
+
+    client = make_client(handler)
+    client._session.cookies["csrfToken"] = "csrf-abc"
+    client.verify_totp(" 123456 ")
+    method, url, body, headers = client._session.calls[0]
+    assert (method, body) == ("POST", {"totp": "123456"})
+    assert headers == {"X-CSRF-Token": "csrf-abc"}
+    assert client._session.calls[1][1].endswith("/users/me.json")
+
+
+def test_verify_totp_rejected_raises_auth_error():
+    client = make_client(lambda method, url, body: FakeResponse(status_code=400, text="bad"))
+    with pytest.raises(PassboltAuthError, match="TOTP"):
+        client.verify_totp("000000")
+
+
+def test_post_and_put_send_json_with_csrf_token():
+    client = make_client(lambda method, url, body: FakeResponse(json_body={"body": {"ok": 1}}))
+    client._session = WritableSession(client._session.handler)
+    client._session.cookies["csrfToken"] = "csrf-abc"
+    assert client.post("/groups.json", {"name": "ops"}) == {"body": {"ok": 1}}
+    assert client.put("/share/resource/x.json", {"permissions": []}) == {"body": {"ok": 1}}
+    assert client._session.calls == [
+        ("POST", SERVER + "/groups.json", {"name": "ops"}, {"X-CSRF-Token": "csrf-abc"}),
+        ("PUT", SERVER + "/share/resource/x.json", {"permissions": []},
+         {"X-CSRF-Token": "csrf-abc"}),
+    ]
+
+
+def test_post_propagates_http_errors():
+    client = make_client(lambda method, url, body: FakeResponse(status_code=400, text="nope"))
+    with pytest.raises(requests.exceptions.HTTPError):
+        client.post("/groups.json", {})
